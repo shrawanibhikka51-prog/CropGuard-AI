@@ -2,6 +2,7 @@
 import { useState, useEffect } from 'react'
 import { jsPDF } from 'jspdf'
 import heroImg from './assets/hero.webp'
+import { supabase } from './supabase'
 
 function App() {
   const [selectedImage, setSelectedImage] = useState(null)
@@ -11,24 +12,164 @@ function App() {
   const [uploadResult, setUploadResult] = useState(null)
   const [error, setError] = useState('')
 
-  // Prediction History
-  const [predictionHistory, setPredictionHistory] = useState(() => {
-    try {
-      return JSON.parse(
-        localStorage.getItem('cropguard_history')
-      ) || []
-    } catch {
-      return []
-    }
-  })
+  // Authentication
+  const [user, setUser] = useState(null)
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authMode, setAuthMode] = useState('login')
+  const [authMessage, setAuthMessage] = useState('')
+  const [authLoading, setAuthLoading] = useState(false)
 
-  // Save history in browser
+  // Prediction History
+  const [predictionHistory, setPredictionHistory] = useState([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+
+  // Restore Supabase Session
   useEffect(() => {
-    localStorage.setItem(
-      'cropguard_history',
-      JSON.stringify(predictionHistory)
-    )
-  }, [predictionHistory])
+    let isMounted = true
+
+    const loadSession = async () => {
+      const { data, error } = await supabase.auth.getSession()
+
+      if (error) {
+        setAuthMessage(error.message)
+        return
+      }
+
+      if (isMounted) {
+        setUser(data.session?.user ?? null)
+      }
+    }
+
+    loadSession()
+
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+    })
+
+    return () => {
+      isMounted = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  // Signup
+  const handleSignUp = async (event) => {
+    event.preventDefault()
+    setAuthLoading(true)
+    setAuthMessage('')
+
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: authEmail.trim(),
+        password: authPassword
+      })
+
+      if (error) throw error
+
+      if (data.session) {
+        setAuthMessage('Account created successfully!')
+      } else {
+        setAuthMessage(
+          'Account created. Please verify your email before login.'
+        )
+      }
+
+      setAuthPassword('')
+    } catch (err) {
+      setAuthMessage(err.message || 'Signup failed.')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  // Login
+  const handleSignIn = async (event) => {
+    event.preventDefault()
+    setAuthLoading(true)
+    setAuthMessage('')
+
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: authEmail.trim(),
+        password: authPassword
+      })
+
+      if (error) throw error
+
+      setUser(data.user)
+      setAuthMessage('Login successful!')
+      setAuthPassword('')
+    } catch (err) {
+      setAuthMessage(err.message || 'Login failed.')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  // Logout
+  const handleSignOut = async () => {
+    setAuthLoading(true)
+
+    try {
+      const { error } = await supabase.auth.signOut()
+
+      if (error) throw error
+
+      setUser(null)
+      setPredictionHistory([])
+      setUploadResult(null)
+      setAuthMessage('')
+    } catch (err) {
+      setAuthMessage(err.message || 'Logout failed.')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  // Fetch Prediction History from Supabase
+  useEffect(() => {
+    const fetchPredictionHistory = async () => {
+      if (!user) {
+        setPredictionHistory([])
+        return
+      }
+
+      setHistoryLoading(true)
+
+      const { data, error } = await supabase
+        .from('predictions')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false })
+
+      if (error) {
+        console.error(error.message)
+        setError('Could not load history: ' + error.message)
+        setPredictionHistory([])
+      } else {
+        setPredictionHistory(
+          (data || []).map(item => ({
+            id: item.id,
+            fileName: item.image_name,
+            predictedClass: item.predicted_class,
+            confidence: item.confidence,
+            crop: item.crop || '',
+            disease: item.disease || '',
+            date: item.created_at
+              ? new Date(item.created_at).toLocaleString()
+              : ''
+          }))
+        )
+      }
+
+      setHistoryLoading(false)
+    }
+
+    fetchPredictionHistory()
+  }, [user])
 
   // Select Image
   const handleImageChange = (event) => {
@@ -74,7 +215,7 @@ function App() {
     setError('')
   }
 
-  // Upload Image and Get Prediction
+  // AI Prediction and Supabase Save
   const handleUpload = async () => {
     if (!selectedFile) {
       setError('Please select a crop image first.')
@@ -90,7 +231,7 @@ function App() {
       formData.append('file', selectedFile)
 
       const response = await fetch(
-        'http://127.0.0.1:8001/upload-image',
+        '`${import.meta.env.VITE_API_URL}/upload-image`',
         {
           method: 'POST',
           body: formData
@@ -105,26 +246,52 @@ function App() {
 
       setUploadResult(data)
 
-      // Save Prediction to History
-      const newPrediction = {
-        id: Date.now(),
-        fileName: selectedFile.name,
-        predictedClass: data.predicted_class || 'Unknown',
+      const predictionRecord = {
+        user_id: user.id,
+        image_name: selectedFile.name,
+        predicted_class: data.predicted_class || 'Unknown',
         confidence: data.confidence ?? 0,
-        crop: data.disease_information?.crop || '',
-        disease: data.disease_information?.disease || '',
-        date: new Date().toLocaleString()
+        crop: data.disease_information?.crop || null,
+        disease: data.disease_information?.disease || null
       }
 
-      setPredictionHistory(previousHistory => [
+      const {
+        data: savedPrediction,
+        error: saveError
+      } = await supabase
+        .from('predictions')
+        .insert([predictionRecord])
+        .select()
+        .single()
+
+      if (saveError) {
+        throw new Error(
+          'Prediction completed, but history could not be saved: ' +
+          saveError.message
+        )
+      }
+
+      const newPrediction = {
+        id: savedPrediction.id,
+        fileName: savedPrediction.image_name,
+        predictedClass: savedPrediction.predicted_class,
+        confidence: savedPrediction.confidence,
+        crop: savedPrediction.crop || '',
+        disease: savedPrediction.disease || '',
+        date: savedPrediction.created_at
+          ? new Date(savedPrediction.created_at).toLocaleString()
+          : new Date().toLocaleString()
+      }
+
+      setPredictionHistory(previous => [
         newPrediction,
-        ...previousHistory
+        ...previous
       ])
 
     } catch (err) {
       setError(
         err.message === 'Failed to fetch'
-          ? 'Cannot connect to backend. Please make sure the backend server is running.'
+          ? 'Cannot connect to backend. Please check your backend server.'
           : err.message
       )
     } finally {
@@ -148,17 +315,29 @@ function App() {
   }
 
   // Clear History
-  const clearHistory = () => {
+  const clearHistory = async () => {
+    if (!user) return
+
     if (
       window.confirm(
         'Are you sure you want to clear all prediction history?'
       )
     ) {
+      const { error } = await supabase
+        .from('predictions')
+        .delete()
+        .eq('user_id', user.id)
+
+      if (error) {
+        setError('Could not clear history: ' + error.message)
+        return
+      }
+
       setPredictionHistory([])
     }
   }
 
-  // Download PDF Report
+  // PDF Report
   const downloadPDF = () => {
     if (!uploadResult) return
 
@@ -174,7 +353,6 @@ function App() {
 
     let y = 20
 
-    // Header
     doc.setFontSize(23)
     doc.setTextColor(22, 101, 52)
     doc.text('CropGuard AI', 20, y)
@@ -192,7 +370,6 @@ function App() {
 
     y += 15
 
-    // Prediction Details
     doc.setFontSize(15)
     doc.setTextColor(0, 0, 0)
     doc.text('Prediction Details', 20, y)
@@ -214,7 +391,6 @@ function App() {
       y += 8
     })
 
-    // Helper for PDF sections
     const addSection = (heading, items) => {
       if (y > 260) {
         doc.addPage()
@@ -233,54 +409,59 @@ function App() {
       doc.setTextColor(50, 50, 50)
 
       if (!items.length) {
-        doc.text('Information not available.', 20, y)
+        doc.text('No information available.', 20, y)
         y += 8
         return
       }
 
       items.forEach(item => {
-        const lines = doc.splitTextToSize(`- ${item}`, 165)
-        const requiredHeight = lines.length * 7
+        const lines = doc.splitTextToSize(`• ${item}`, 170)
 
-        if (y + requiredHeight > 275) {
+        if (y + lines.length * 6 > 275) {
           doc.addPage()
           y = 20
         }
 
         doc.text(lines, 20, y)
-        y += requiredHeight + 2
+        y += lines.length * 6 + 2
       })
     }
 
     addSection('Symptoms', symptoms)
-    addSection('Prevention Methods', prevention)
+    addSection('Prevention and Care', prevention)
 
-    // Disclaimer
-    if (y > 260) {
+    if (y > 250) {
       doc.addPage()
       y = 20
     }
 
     y += 10
 
+    doc.setFontSize(13)
+    doc.setTextColor(180, 83, 9)
+    doc.text('Disclaimer', 20, y)
+
+    y += 8
+
     doc.setFontSize(10)
-    doc.setTextColor(160, 90, 0)
+    doc.setTextColor(80, 80, 80)
 
-    const disclaimer =
-      'Disclaimer: AI predictions are informational and may not always be accurate. Consult an agricultural expert before making crop-treatment decisions.'
+    const disclaimer = doc.splitTextToSize(
+      'This report is generated by an AI model and is intended for informational purposes only. Predictions may not always be accurate. Consult an agricultural expert before making important crop-treatment decisions.',
+      170
+    )
 
-    const disclaimerLines = doc.splitTextToSize(disclaimer, 165)
-    doc.text(disclaimerLines, 20, y)
+    doc.text(disclaimer, 20, y)
 
-    // Footer on every page
-    const totalPages = doc.internal.getNumberOfPages()
+    const pageCount = doc.internal.getNumberOfPages()
 
-    for (let page = 1; page <= totalPages; page++) {
+    for (let page = 1; page <= pageCount; page++) {
       doc.setPage(page)
       doc.setFontSize(9)
       doc.setTextColor(120, 120, 120)
+
       doc.text(
-        `CropGuard AI | Page ${page} of ${totalPages}`,
+        `CropGuard AI | Page ${page} of ${pageCount}`,
         105,
         290,
         { align: 'center' }
@@ -290,403 +471,716 @@ function App() {
     doc.save('CropGuard_AI_Report.pdf')
   }
 
+  // Dashboard Analytics
+  const totalPredictions = predictionHistory.length
+
+  const healthyPredictions = predictionHistory.filter(item =>
+    item.predictedClass?.toLowerCase().includes('healthy')
+  ).length
+
+  const diseasePredictions =
+    totalPredictions - healthyPredictions
+
+  const averageConfidence =
+    totalPredictions > 0
+      ? (
+          predictionHistory.reduce(
+            (total, item) =>
+              total + (Number(item.confidence) || 0),
+            0
+          ) / totalPredictions
+        ).toFixed(1)
+      : '0.0'
+
+  // Login / Signup Page
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-green-100 flex flex-col items-center justify-center px-5 py-10">
+
+        <h1 className="text-3xl font-bold text-green-800 mb-8">
+          🌱 CropGuard AI
+        </h1>
+
+        <section className="w-full max-w-xl bg-white rounded-2xl shadow-xl p-6 sm:p-10">
+
+          <h2 className="text-2xl font-bold text-green-800 text-center mb-2">
+            {authMode === 'login'
+              ? 'Login to CropGuard AI'
+              : 'Create an Account'}
+          </h2>
+
+          <p className="text-sm text-gray-500 text-center mb-5">
+            Sign in or create an account to use CropGuard AI.
+          </p>
+
+          <form
+            onSubmit={
+              authMode === 'login'
+                ? handleSignIn
+                : handleSignUp
+            }
+            className="space-y-4"
+          >
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">
+                Email Address
+              </label>
+
+              <input
+                type="email"
+                value={authEmail}
+                onChange={e => setAuthEmail(e.target.value)}
+                required
+                autoComplete="email"
+                placeholder="Enter your email"
+                className="w-full border border-gray-300 rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-green-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">
+                Password
+              </label>
+
+              <input
+                type="password"
+                value={authPassword}
+                onChange={e => setAuthPassword(e.target.value)}
+                required
+                minLength={6}
+                autoComplete={
+                  authMode === 'login'
+                    ? 'current-password'
+                    : 'new-password'
+                }
+                placeholder="Enter your password"
+                className="w-full border border-gray-300 rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-green-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="w-full bg-green-700 hover:bg-green-800 disabled:opacity-60 text-white py-3 rounded-lg font-bold transition"
+            >
+              {authLoading
+                ? 'Please wait...'
+                : authMode === 'login'
+                  ? 'Login'
+                  : 'Create Account'}
+            </button>
+
+          </form>
+
+          {authMessage && (
+            <p className="mt-4 text-center text-sm text-green-700">
+              {authMessage}
+            </p>
+          )}
+
+          <div className="text-center mt-6">
+
+            <p className="text-gray-600 text-sm">
+              {authMode === 'login'
+                ? "Don't have an account?"
+                : 'Already have an account?'}
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode(
+                  authMode === 'login' ? 'signup' : 'login'
+                )
+                setAuthMessage('')
+              }}
+              className="text-green-700 font-bold hover:underline mt-2"
+            >
+              {authMode === 'login'
+                ? 'Create New Account'
+                : 'Login Instead'}
+            </button>
+
+          </div>
+
+        </section>
+
+        <p className="text-green-800 text-sm mt-8 text-center max-w-md">
+          AI-powered crop disease detection to help farmers identify
+          plant diseases and protect their crops.
+        </p>
+
+      </div>
+    )
+  }
+
   const diseaseInfo = uploadResult?.disease_information
 
   return (
     <div className="min-h-screen bg-green-50 text-gray-800">
 
       {/* Navbar */}
-      <nav className="sticky top-0 z-50 flex flex-wrap items-center justify-between gap-4 px-6 md:px-12 py-5 bg-white shadow-sm">
+      <nav className="bg-green-950 text-white sticky top-0 z-50 shadow-lg">
 
-        <h1 className="text-2xl font-bold text-green-700">
-          🌱 CropGuard AI
-        </h1>
+        <div className="max-w-7xl mx-auto px-6 py-4 flex flex-wrap justify-between items-center gap-4">
 
-        <div className="flex flex-wrap gap-5 items-center text-sm md:text-base">
-          <a href="#home" className="hover:text-green-600">Home</a>
-          <a href="#features" className="hover:text-green-600">Features</a>
-          <a href="#upload" className="hover:text-green-600">Upload</a>
-          <a href="#history" className="hover:text-green-600">History</a>
-          <a href="#about" className="hover:text-green-600">About</a>
-
-          <a
-            href="#upload"
-            className="bg-green-700 hover:bg-green-800 text-white px-5 py-2 rounded-lg"
-          >
-            Get Started
+          <a href="#home" className="text-2xl font-bold text-green-300">
+            🌱 CropGuard AI
           </a>
-        </div>
 
+          <div className="flex flex-wrap items-center gap-5 text-sm font-medium">
+
+            <a href="#home" className="hover:text-green-300">Home</a>
+            <a href="#dashboard" className="hover:text-green-300">Dashboard</a>
+            <a href="#features" className="hover:text-green-300">Features</a>
+            <a href="#upload" className="hover:text-green-300">Upload</a>
+            <a href="#history" className="hover:text-green-300">History</a>
+            <a href="#about" className="hover:text-green-300">About</a>
+
+            <span className="text-green-300 hidden md:inline">
+              {user.email}
+            </span>
+
+            <button
+              onClick={handleSignOut}
+              disabled={authLoading}
+              className="bg-red-500 hover:bg-red-600 disabled:opacity-60 px-4 py-2 rounded-lg transition"
+            >
+              {authLoading ? 'Please wait...' : 'Logout'}
+            </button>
+
+          </div>
+        </div>
       </nav>
 
-      {/* Hero Section */}
-      <main
+      {/* Hero */}
+      <section
         id="home"
-        className="max-w-7xl mx-auto px-6 md:px-12 py-16 md:py-24 flex flex-col md:flex-row items-center gap-12"
+        className="relative min-h-[600px] flex items-center"
+        style={{
+          backgroundImage: `linear-gradient(rgba(0,40,10,0.72), rgba(0,40,10,0.72)), url(${heroImg})`,
+          backgroundSize: 'cover',
+          backgroundPosition: 'center'
+        }}
       >
 
-        <div className="flex-1">
+        <div className="max-w-7xl mx-auto px-6 py-24 text-white">
 
-          <p className="text-green-700 font-bold tracking-wider mb-5">
-            AI-POWERED SMART FARMING ASSISTANT
-          </p>
+          <div className="max-w-3xl">
 
-          <h2 className="text-4xl md:text-6xl font-bold leading-tight mb-6">
-            Protect Your Crops With
-            <span className="text-green-700">
-              {' '}Artificial Intelligence.
-            </span>
-          </h2>
+            <p className="text-green-300 font-bold tracking-widest mb-5">
+              SMART AGRICULTURE • AI TECHNOLOGY
+            </p>
 
-          <p className="text-lg text-gray-600 leading-relaxed mb-8">
-            Detect possible crop diseases early using AI-powered leaf
-            image analysis and get helpful farming guidance.
-            Make smarter decisions for healthier crops.
-          </p>
+            <h1 className="text-4xl md:text-6xl font-extrabold leading-tight mb-6">
+              Protect Your Crops with
+              <span className="text-green-300"> Artificial Intelligence</span>
+            </h1>
 
-          <a
-            href="#upload"
-            className="inline-block bg-green-700 hover:bg-green-800 text-white px-8 py-4 rounded-xl font-semibold shadow-lg transition"
-          >
-            Explore CropGuard AI →
-          </a>
+            <p className="text-lg md:text-xl text-green-100 leading-relaxed mb-8">
+              Detect crop diseases early using AI-powered image
+              recognition. Upload a plant image and get useful
+              information about possible diseases and prevention.
+            </p>
 
-          <div className="flex flex-wrap gap-6 mt-10 text-sm text-gray-600">
-            <span>🌿 Smart Farming</span>
-            <span>🔬 AI Technology</span>
-            <span>🌍 Farmer Support</span>
-          </div>
+            <div className="flex flex-wrap gap-4">
 
-        </div>
+              <a
+                href="#upload"
+                className="bg-green-500 hover:bg-green-600 text-white px-8 py-4 rounded-xl font-bold shadow-lg transition"
+              >
+                Detect Crop Disease →
+              </a>
 
-        <div className="flex-1 w-full">
+              <a
+                href="#about"
+                className="border border-white hover:bg-white hover:text-green-900 px-8 py-4 rounded-xl font-bold transition"
+              >
+                Learn More
+              </a>
 
-          <div className="relative">
-
-            <img
-              src={heroImg}
-              alt="Healthy green crop leaves in a farm"
-              className="w-full h-[320px] md:h-[480px] object-cover rounded-3xl shadow-2xl"
-            />
-
-            <div className="absolute bottom-5 left-5 right-5 bg-white/90 backdrop-blur-sm p-4 rounded-xl shadow-lg">
-              <p className="text-green-800 font-bold">
-                🌱 Healthy Crops, Better Future
-              </p>
-
-              <p className="text-sm text-gray-600">
-                Technology supporting smarter agriculture.
-              </p>
             </div>
 
           </div>
+        </div>
+      </section>
+
+      {/* Dashboard Analytics */}
+      <section
+        id="dashboard"
+        className="py-16 px-6 md:px-12 bg-white"
+      >
+
+        <div className="max-w-7xl mx-auto">
+
+          <div className="mb-10">
+
+            <p className="text-green-700 font-bold tracking-widest mb-2">
+              YOUR OVERVIEW
+            </p>
+
+            <h2 className="text-3xl md:text-4xl font-bold text-green-950">
+              Analytics Dashboard
+            </h2>
+
+            <p className="text-gray-500 mt-2">
+              Track your crop disease detection activity.
+            </p>
+
+          </div>
+
+          {historyLoading ? (
+
+            <div className="bg-green-50 rounded-2xl p-10 text-center">
+              <p className="text-green-800 font-semibold">
+                Loading dashboard analytics...
+              </p>
+            </div>
+
+          ) : (
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+
+              {/* Total Predictions */}
+              <div className="bg-green-50 border border-green-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
+
+                <div className="flex justify-between items-center">
+                  <div className="bg-green-100 p-3 rounded-xl text-2xl">
+                    🔍
+                  </div>
+                  <span className="text-xs text-green-700 font-semibold">
+                    TOTAL
+                  </span>
+                </div>
+
+                <h3 className="text-3xl font-bold text-green-900 mt-5">
+                  {totalPredictions}
+                </h3>
+
+                <p className="text-gray-500 mt-1">
+                  Total Predictions
+                </p>
+
+              </div>
+
+              {/* Healthy Predictions */}
+              <div className="bg-blue-50 border border-blue-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
+
+                <div className="flex justify-between items-center">
+                  <div className="bg-blue-100 p-3 rounded-xl text-2xl">
+                    🌿
+                  </div>
+                  <span className="text-xs text-blue-700 font-semibold">
+                    HEALTHY
+                  </span>
+                </div>
+
+                <h3 className="text-3xl font-bold text-blue-900 mt-5">
+                  {healthyPredictions}
+                </h3>
+
+                <p className="text-gray-500 mt-1">
+                  Healthy Predictions
+                </p>
+
+              </div>
+
+              {/* Disease Predictions */}
+              <div className="bg-red-50 border border-red-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
+
+                <div className="flex justify-between items-center">
+                  <div className="bg-red-100 p-3 rounded-xl text-2xl">
+                    🦠
+                  </div>
+                  <span className="text-xs text-red-700 font-semibold">
+                    DISEASE
+                  </span>
+                </div>
+
+                <h3 className="text-3xl font-bold text-red-900 mt-5">
+                  {diseasePredictions}
+                </h3>
+
+                <p className="text-gray-500 mt-1">
+                  Disease Predictions
+                </p>
+
+              </div>
+
+              {/* Average Confidence */}
+              <div className="bg-purple-50 border border-purple-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
+
+                <div className="flex justify-between items-center">
+                  <div className="bg-purple-100 p-3 rounded-xl text-2xl">
+                    📊
+                  </div>
+                  <span className="text-xs text-purple-700 font-semibold">
+                    AVERAGE
+                  </span>
+                </div>
+
+                <h3 className="text-3xl font-bold text-purple-900 mt-5">
+                  {averageConfidence}%
+                </h3>
+
+                <p className="text-gray-500 mt-1">
+                  Average Confidence
+                </p>
+
+              </div>
+
+            </div>
+
+          )}
+
+          <div className="mt-8 bg-green-950 text-white rounded-2xl p-7 md:p-9 flex flex-col md:flex-row justify-between items-center gap-5">
+
+            <div>
+              <h3 className="text-2xl font-bold text-green-300">
+                Keep Your Crops Healthy 🌱
+              </h3>
+
+              <p className="text-green-100 mt-2">
+                Analyze crop images and monitor your prediction history.
+              </p>
+            </div>
+
+            <a
+              href="#upload"
+              className="bg-green-500 hover:bg-green-600 px-7 py-3 rounded-xl font-bold whitespace-nowrap transition"
+            >
+              New Prediction →
+            </a>
+
+          </div>
 
         </div>
+      </section>
 
-      </main>
-
-      {/* Features Section */}
-      <section id="features" className="bg-white py-20 px-6 md:px-12">
+      {/* Features */}
+      <section id="features" className="py-20 px-6 md:px-12 bg-green-50">
 
         <div className="max-w-7xl mx-auto">
 
           <div className="text-center mb-14">
 
-            <p className="text-green-700 font-semibold mb-3">
-              WHAT WE OFFER
+            <p className="text-green-700 font-bold tracking-widest mb-3">
+              OUR FEATURES
             </p>
 
-            <h2 className="text-3xl md:text-4xl font-bold mb-4">
-              Our Smart Features
+            <h2 className="text-3xl md:text-4xl font-bold text-gray-900 mb-4">
+              Smart Features for Better Farming
             </h2>
 
             <p className="text-gray-600 max-w-2xl mx-auto">
-              Helping farmers make informed crop-care decisions
-              with the power of artificial intelligence.
+              CropGuard AI combines machine learning and simple
+              technology to support smarter crop monitoring.
             </p>
 
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+          <div className="grid md:grid-cols-3 gap-8">
 
-            <div className="p-8 rounded-2xl bg-green-50 hover:shadow-xl transition">
-              <div className="text-5xl mb-5">🔬</div>
-
-              <h3 className="text-xl font-bold mb-3">
-                Disease Detection
+            <div className="bg-white p-8 rounded-2xl border border-green-100 hover:shadow-xl transition">
+              <div className="text-5xl mb-5">🔍</div>
+              <h3 className="text-xl font-bold text-green-900 mb-3">
+                AI Disease Detection
               </h3>
-
               <p className="text-gray-600 leading-relaxed">
-                Upload a crop leaf image to get an AI-generated
-                prediction of possible crop diseases.
+                Upload a crop leaf image and let the AI model analyze it
+                to predict a possible plant disease.
               </p>
             </div>
 
-            <div className="p-8 rounded-2xl bg-green-50 hover:shadow-xl transition">
-              <div className="text-5xl mb-5">🌿</div>
-
-              <h3 className="text-xl font-bold mb-3">
-                Crop Guidance
+            <div className="bg-white p-8 rounded-2xl border border-green-100 hover:shadow-xl transition">
+              <div className="text-5xl mb-5">📊</div>
+              <h3 className="text-xl font-bold text-green-900 mb-3">
+                Prediction Confidence
               </h3>
-
               <p className="text-gray-600 leading-relaxed">
-                Understand possible symptoms and learn about
-                preventive crop-care practices.
+                View the model confidence score along with predicted
+                crop and disease information.
               </p>
             </div>
 
-            <div className="p-8 rounded-2xl bg-green-50 hover:shadow-xl transition">
-              <div className="text-5xl mb-5">🌍</div>
-
-              <h3 className="text-xl font-bold mb-3">
-                Multilingual Support
+            <div className="bg-white p-8 rounded-2xl border border-green-100 hover:shadow-xl transition">
+              <div className="text-5xl mb-5">📄</div>
+              <h3 className="text-xl font-bold text-green-900 mb-3">
+                PDF Reports
               </h3>
-
               <p className="text-gray-600 leading-relaxed">
-                Access farming information in Marathi and English
-                for easier understanding.
+                Generate and download reports containing prediction
+                details, symptoms and prevention tips.
               </p>
             </div>
 
           </div>
-
         </div>
-
       </section>
 
       {/* Upload Section */}
-      <section id="upload" className="bg-green-50 py-20 px-6 md:px-12">
+      <section id="upload" className="py-20 px-6 md:px-12 bg-white">
 
-        <div className="max-w-4xl mx-auto text-center">
+        <div className="max-w-5xl mx-auto">
 
-          <p className="text-green-700 font-semibold mb-3">
-            AI CROP DISEASE DETECTION
-          </p>
+          <div className="text-center mb-12">
 
-          <h2 className="text-3xl md:text-4xl font-bold mb-4">
-            Upload Your Crop Image
-          </h2>
+            <p className="text-green-700 font-bold tracking-widest mb-3">
+              AI CROP ANALYSIS
+            </p>
 
-          <p className="text-gray-600 mb-10 max-w-2xl mx-auto">
-            Select a clear image of a crop leaf to get started
-            with AI-based disease detection.
-          </p>
+            <h2 className="text-3xl md:text-4xl font-bold text-green-950 mb-4">
+              Upload Your Crop Image
+            </h2>
 
-          <div className="border-2 border-dashed border-green-400 bg-white rounded-3xl p-8 md:p-12 shadow-sm">
+            <p className="text-gray-600 max-w-2xl mx-auto">
+              Select a clear image of a crop leaf to get an AI-based
+              disease prediction.
+            </p>
 
-            {selectedImage ? (
+          </div>
 
-              <div className="mb-6">
+          <div className="bg-green-50 rounded-3xl shadow-xl p-6 md:p-10 border border-green-100">
 
-                <img
-                  src={selectedImage}
-                  alt="Selected crop leaf preview"
-                  className="mx-auto max-h-80 max-w-full rounded-xl object-contain shadow-md"
+            <div className="border-2 border-dashed border-green-300 rounded-2xl p-8 md:p-12 text-center bg-white">
+
+              <div className="text-6xl mb-5">🌿</div>
+
+              <h3 className="text-xl font-bold text-green-900 mb-3">
+                Choose a Crop Image
+              </h3>
+
+              <p className="text-gray-500 text-sm mb-6">
+                Supported formats: JPG, PNG and WEBP. Maximum size: 5 MB.
+              </p>
+
+              <label className="inline-block bg-green-700 hover:bg-green-800 text-white px-7 py-3 rounded-xl font-bold cursor-pointer transition">
+
+                Choose Image
+
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleImageChange}
+                  className="hidden"
                 />
 
-                <p className="text-green-800 font-semibold mt-5">
-                  ✓ Image Selected Successfully!
-                </p>
+              </label>
 
-                <p className="text-sm text-gray-500 mt-2 break-all">
-                  {fileName}
-                </p>
+              {selectedImage && (
 
-              </div>
+                <div className="mt-8">
 
-            ) : (
+                  <img
+                    src={selectedImage}
+                    alt="Selected crop"
+                    className="max-h-72 mx-auto rounded-xl shadow-md object-contain"
+                  />
 
-              <div>
-                <div className="text-6xl mb-5">📸</div>
+                  <p className="text-green-800 font-semibold mt-4 break-all">
+                    {fileName}
+                  </p>
 
-                <h3 className="text-xl font-bold mb-3">
-                  Choose Your Crop Image
-                </h3>
+                  <button
+                    onClick={removeImage}
+                    className="text-red-600 hover:text-red-800 text-sm font-semibold mt-3"
+                  >
+                    Remove Image
+                  </button>
 
-                <p className="text-gray-500 mb-6">
-                  Upload a clear picture of a crop leaf.
-                </p>
-              </div>
+                </div>
 
-            )}
+              )}
 
-            <label className="inline-block cursor-pointer bg-green-700 hover:bg-green-800 text-white px-8 py-3 rounded-xl font-semibold transition">
+            </div>
 
-              {selectedImage ? 'Choose Another Image' : 'Choose Image'}
-
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                onChange={handleImageChange}
-                className="hidden"
-              />
-
-            </label>
-
-            {selectedImage && (
-              <>
-
-                <button
-                  type="button"
-                  onClick={removeImage}
-                  className="block mx-auto mt-5 text-red-600 hover:text-red-800 font-medium"
-                >
-                  Remove Image
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleUpload}
-                  disabled={loading}
-                  className="mt-6 block mx-auto bg-green-700 hover:bg-green-800 disabled:bg-gray-400 text-white px-10 py-3 rounded-xl font-semibold shadow-md transition"
-                >
-                  {loading ? 'Analyzing Image...' : '🔬 Detect Disease'}
-                </button>
-
-              </>
-            )}
-
-            {/* Error */}
             {error && (
-              <div className="mt-6 bg-red-50 border border-red-200 text-red-700 rounded-xl p-4">
+              <div className="mt-5 bg-red-50 border border-red-200 text-red-700 p-4 rounded-xl">
                 {error}
               </div>
             )}
 
-            {/* Prediction Result */}
-            {uploadResult && (
-              <div className="mt-8 bg-green-50 border border-green-200 rounded-2xl p-6 text-left">
+            <div className="text-center mt-8">
 
-                <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
+              <button
+                onClick={handleUpload}
+                disabled={!selectedFile || loading}
+                className="bg-green-700 hover:bg-green-800 disabled:bg-gray-400 disabled:cursor-not-allowed text-white px-10 py-4 rounded-xl font-bold text-lg shadow-lg transition"
+              >
+                {loading ? 'Analyzing Image...' : '🔍 Detect Disease'}
+              </button>
 
-                  <h3 className="text-xl font-bold text-green-800">
-                    🌱 AI Prediction Result
+              {loading && (
+                <p className="text-green-700 text-sm mt-4">
+                  Please wait while our AI model analyzes your image.
+                </p>
+              )}
+
+            </div>
+
+          </div>
+        </div>
+      </section>
+
+      {/* Prediction Result */}
+      {uploadResult && (
+
+        <section id="result" className="py-20 px-6 md:px-12 bg-green-50">
+
+          <div className="max-w-5xl mx-auto">
+
+            <div className="text-center mb-10">
+              <p className="text-green-700 font-bold tracking-widest mb-3">
+                ANALYSIS COMPLETED
+              </p>
+
+              <h2 className="text-3xl md:text-4xl font-bold text-green-950">
+                🌱 Prediction Result
+              </h2>
+            </div>
+
+            <div className="bg-white border border-green-200 rounded-3xl p-6 md:p-10 shadow-lg">
+
+              <div className="grid md:grid-cols-2 gap-8 items-center">
+
+                <div>
+
+                  <p className="text-sm text-green-700 font-bold mb-2">
+                    PREDICTED CROP
+                  </p>
+
+                  <h3 className="text-2xl font-bold text-green-950 mb-6">
+                    {diseaseInfo?.crop || 'Unknown'}
                   </h3>
 
-                  <span className="bg-green-200 text-green-800 px-3 py-1 rounded-full text-sm font-semibold">
-                    Prediction Successful
-                  </span>
-
-                </div>
-
-                <div className="bg-white rounded-xl p-5 mb-5">
-
-                  <p className="text-gray-500 text-sm mb-2">
-                    Predicted Crop Disease
+                  <p className="text-sm text-green-700 font-bold mb-2">
+                    PREDICTED DISEASE
                   </p>
 
-                  <h4 className="text-2xl font-bold text-green-800">
-                    {diseaseInfo?.crop || formatClassName(uploadResult.predicted_class)}
-                    {diseaseInfo?.disease
-                      ? ` - ${diseaseInfo.disease}`
-                      : ''}
-                  </h4>
+                  <h3 className="text-2xl font-bold text-green-950 mb-6">
+                    {diseaseInfo?.disease ||
+                      formatClassName(uploadResult.predicted_class)}
+                  </h3>
 
-                  <p className="text-sm text-gray-500 mt-2">
-                    Class: {uploadResult.predicted_class}
+                  <p className="text-sm text-green-700 font-bold mb-2">
+                    MODEL CONFIDENCE
                   </p>
 
-                </div>
+                  <div className="flex items-center gap-4">
 
-                {/* Confidence */}
-                <div className="bg-white rounded-xl p-5 mb-5">
+                    <div className="flex-1 bg-green-200 rounded-full h-4 overflow-hidden">
 
-                  <div className="flex justify-between items-center mb-3">
+                      <div
+                        className="bg-green-600 h-4 rounded-full"
+                        style={{
+                          width: `${Math.min(
+                            Math.max(Number(uploadResult.confidence) || 0, 0),
+                            100
+                          )}%`
+                        }}
+                      />
 
-                    <span className="font-semibold text-gray-700">
-                      Model Confidence
-                    </span>
+                    </div>
 
-                    <span className="text-xl font-bold text-green-700">
+                    <span className="text-xl font-bold text-green-800">
                       {uploadResult.confidence}%
                     </span>
 
                   </div>
 
-                  <div className="w-full bg-gray-200 rounded-full h-3">
-
-                    <div
-                      className="bg-green-600 h-3 rounded-full"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.max(0, Number(uploadResult.confidence) || 0)
-                        )}%`
-                      }}
-                    />
-
-                  </div>
-
                 </div>
 
-                {/* Symptoms */}
-                {diseaseInfo ? (
-                  <>
+                <div className="bg-green-50 rounded-2xl p-6">
 
-                    <div className="bg-white rounded-xl p-5 mb-5">
+                  <h3 className="text-xl font-bold text-green-900 mb-4">
+                    📋 Prediction Summary
+                  </h3>
 
-                      <h4 className="text-lg font-bold text-green-800 mb-3">
-                        🔍 Symptoms
-                      </h4>
+                  <p className="text-gray-600 leading-relaxed">
+                    The AI model has analyzed the uploaded crop image
+                    and generated a prediction based on its learned
+                    image patterns.
+                  </p>
 
-                      <ul className="list-disc pl-5 space-y-2 text-gray-700">
-                        {diseaseInfo.symptoms?.map((symptom, index) => (
-                          <li key={index}>{symptom}</li>
-                        ))}
-                      </ul>
+                  <p className="text-sm text-gray-500 mt-4">
+                    Image: {fileName}
+                  </p>
 
-                    </div>
+                  <button
+                    onClick={downloadPDF}
+                    className="mt-6 w-full bg-green-700 hover:bg-green-800 text-white py-3 rounded-xl font-bold transition"
+                  >
+                    📄 Download PDF Report
+                  </button>
 
-                    {/* Prevention */}
-                    <div className="bg-white rounded-xl p-5 mb-5">
-
-                      <h4 className="text-lg font-bold text-green-800 mb-3">
-                        🌿 Prevention Methods
-                      </h4>
-
-                      <ul className="list-disc pl-5 space-y-2 text-gray-700">
-                        {diseaseInfo.prevention?.map((item, index) => (
-                          <li key={index}>{item}</li>
-                        ))}
-                      </ul>
-
-                    </div>
-
-                  </>
-                ) : (
-                  <div className="bg-yellow-50 border border-yellow-200 text-yellow-800 rounded-xl p-4">
-                    Additional disease information is not available yet.
-                  </div>
-                )}
-
-                {/* Disclaimer */}
-                <div className="bg-yellow-50 border border-yellow-200 text-yellow-800 rounded-xl p-4 text-sm">
-                  ⚠️ {uploadResult.disclaimer ||
-                    'This AI prediction is for informational purposes. Confirm the result with an agricultural expert before making crop-treatment decisions.'}
                 </div>
-
-                {/* PDF Download Button */}
-                <button
-                  type="button"
-                  onClick={downloadPDF}
-                  className="mt-5 bg-green-700 hover:bg-green-800 text-white px-6 py-3 rounded-xl font-semibold transition"
-                >
-                  📄 Download PDF Report
-                </button>
 
               </div>
-            )}
 
+              <div className="grid md:grid-cols-2 gap-6 mt-8">
+
+                <div className="bg-green-50 rounded-2xl p-6">
+
+                  <h3 className="text-lg font-bold text-green-900 mb-4">
+                    🩺 Symptoms
+                  </h3>
+
+                  {diseaseInfo?.symptoms?.length > 0 ? (
+                    <ul className="list-disc pl-5 space-y-2 text-gray-600">
+                      {diseaseInfo.symptoms.map((item, index) => (
+                        <li key={index}>{item}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-gray-500">
+                      No symptom information available.
+                    </p>
+                  )}
+
+                </div>
+
+                <div className="bg-green-50 rounded-2xl p-6">
+
+                  <h3 className="text-lg font-bold text-green-900 mb-4">
+                    🛡 Prevention and Care
+                  </h3>
+
+                  {diseaseInfo?.prevention?.length > 0 ? (
+                    <ul className="list-disc pl-5 space-y-2 text-gray-600">
+                      {diseaseInfo.prevention.map((item, index) => (
+                        <li key={index}>{item}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-gray-500">
+                      No prevention information available.
+                    </p>
+                  )}
+
+                </div>
+
+              </div>
+
+              <div className="bg-yellow-50 border border-yellow-200 rounded-xl p-5 mt-8">
+
+                <h3 className="font-bold text-yellow-800 mb-2">
+                  ⚠ Important Disclaimer
+                </h3>
+
+                <p className="text-sm text-yellow-800 leading-relaxed">
+                  AI predictions are informational and may not always
+                  be accurate. Model confidence does not guarantee
+                  that a disease is present. Consult an agricultural
+                  expert before making important crop-treatment decisions.
+                </p>
+
+              </div>
+
+            </div>
           </div>
-
-          <div className="mt-6 text-sm text-gray-500">
-            Supported formats: JPG, JPEG, PNG and WEBP.
-            Maximum size: 5 MB.
-          </div>
-
-        </div>
-
-      </section>
+        </section>
+      )}
 
       {/* Prediction History */}
       <section id="history" className="bg-white py-20 px-6 md:px-12">
@@ -726,7 +1220,15 @@ function App() {
 
           </div>
 
-          {predictionHistory.length === 0 ? (
+          {historyLoading ? (
+
+            <div className="bg-green-50 rounded-2xl p-10 text-center">
+              <p className="text-green-800 font-semibold">
+                Loading prediction history...
+              </p>
+            </div>
+
+          ) : predictionHistory.length === 0 ? (
 
             <div className="bg-green-50 rounded-2xl p-10 text-center border border-green-100">
 
@@ -797,7 +1299,6 @@ function App() {
                     </div>
 
                   </div>
-
                 </div>
 
               ))}
@@ -807,61 +1308,60 @@ function App() {
           )}
 
         </div>
-
       </section>
 
-      {/* About Section */}
-      <section id="about" className="bg-green-100 py-20 px-6 md:px-12">
+      {/* About */}
+      <section id="about" className="bg-green-50 py-20 px-6 md:px-12">
 
-        <div className="max-w-5xl mx-auto text-center">
+        <div className="max-w-6xl mx-auto">
 
-          <p className="text-green-700 font-semibold mb-3">
-            ABOUT OUR PROJECT
-          </p>
+          <div className="grid md:grid-cols-2 gap-12 items-center">
 
-          <h2 className="text-3xl md:text-4xl font-bold mb-6">
-            Technology for Better Farming
-          </h2>
+            <div>
 
-          <p className="text-gray-700 text-lg leading-relaxed">
-            CropGuard AI is an AI-powered smart farming assistant
-            designed to help farmers identify possible crop diseases
-            through leaf image analysis and access useful crop-care
-            information.
-          </p>
+              <p className="text-green-700 font-bold tracking-widest mb-3">
+                ABOUT THE PROJECT
+              </p>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-10 text-left">
+              <h2 className="text-3xl md:text-4xl font-bold text-green-950 mb-6">
+                About CropGuard AI
+              </h2>
 
-            <div className="bg-white p-6 rounded-xl shadow-sm">
+              <p className="text-gray-600 leading-relaxed mb-5">
+                CropGuard AI is an AI-powered crop disease detection
+                project designed to help identify possible plant
+                diseases through image analysis.
+              </p>
 
-              <h3 className="font-bold text-lg text-green-800 mb-2">
-                🎯 Our Mission
-              </h3>
+              <p className="text-gray-600 leading-relaxed mb-5">
+                The project uses a deep learning image classification
+                model to analyze crop leaf images and predict a
+                possible disease category.
+              </p>
 
-              <p className="text-gray-600">
-                Support farmers with accessible technology
-                and useful agricultural information.
+              <p className="text-gray-600 leading-relaxed">
+                It also provides useful information about symptoms
+                and prevention, helping users understand the prediction.
               </p>
 
             </div>
 
-            <div className="bg-white p-6 rounded-xl shadow-sm">
+            <div className="bg-green-900 text-white rounded-3xl p-8 md:p-10 shadow-xl">
 
-              <h3 className="font-bold text-lg text-green-800 mb-2">
-                💡 Our Vision
+              <div className="text-6xl mb-6">🌾</div>
+
+              <h3 className="text-2xl font-bold text-green-300 mb-5">
+                Our Mission
               </h3>
 
-              <p className="text-gray-600">
-                Encourage smarter farming through
-                artificial intelligence.
+              <p className="text-green-100 leading-relaxed text-lg">
+                Encourage smarter farming through artificial intelligence.
               </p>
 
             </div>
 
           </div>
-
         </div>
-
       </section>
 
       {/* Footer */}
