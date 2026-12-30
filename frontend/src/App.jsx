@@ -2,7 +2,7 @@
 import { useState, useEffect } from 'react'
 import { jsPDF } from 'jspdf'
 import heroImg from './assets/hero.webp'
-import { supabase } from './assets/supabase'
+import { supabase } from './supabase'
 
 function App() {
   const [selectedImage, setSelectedImage] = useState(null)
