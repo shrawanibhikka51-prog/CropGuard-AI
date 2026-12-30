@@ -3,6 +3,7 @@ import json
 import numpy as np
 import tensorflow as tf
 
+from pathlib import Path
 from io import BytesIO
 from PIL import Image
 
@@ -23,7 +24,10 @@ app = FastAPI(
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173"
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -31,12 +35,14 @@ app.add_middleware(
 
 
 # Load Trained AI Model
-MODEL_PATH = "models/CropGuard_best.keras"
-CLASS_PATH = "models/class_names.json"
+BASE_DIR = Path(__file__).resolve().parent
+
+MODEL_PATH = BASE_DIR / "models" / "CropGuard_best.keras"
+CLASS_PATH = BASE_DIR / "models" / "class_names.json"
 
 model = tf.keras.models.load_model(MODEL_PATH)
 
-with open(CLASS_PATH, "r") as file:
+with open(CLASS_PATH, "r", encoding="utf-8") as file:
     class_names = json.load(file)
 
 
@@ -62,7 +68,11 @@ def health_check():
 @app.post("/upload-image")
 async def upload_image(file: UploadFile = File(...)):
 
-    allowed_types = ["image/jpeg", "image/png", "image/webp"]
+    allowed_types = [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+    ]
 
     if file.content_type not in allowed_types:
         raise HTTPException(
@@ -86,28 +96,47 @@ async def upload_image(file: UploadFile = File(...)):
 
     try:
         # Read and preprocess image
-        image = Image.open(BytesIO(image_data)).convert("RGB")
+        image = Image.open(
+            BytesIO(image_data)
+        ).convert("RGB")
+
         image = image.resize((224, 224))
 
-        image_array = np.array(image, dtype=np.float32)
+        image_array = np.array(
+            image,
+            dtype=np.float32
+        )
 
         # MobileNetV2 preprocessing
         image_array = tf.keras.applications.mobilenet_v2.preprocess_input(
             image_array
         )
 
-        image_array = np.expand_dims(image_array, axis=0)
+        image_array = np.expand_dims(
+            image_array,
+            axis=0
+        )
 
         # Predict disease
-        predictions = model.predict(image_array, verbose=0)
+        predictions = model.predict(
+            image_array,
+            verbose=0
+        )
 
-        predicted_index = int(np.argmax(predictions[0]))
-        confidence = float(predictions[0][predicted_index]) * 100
+        predicted_index = int(
+            np.argmax(predictions[0])
+        )
+
+        confidence = (
+            float(predictions[0][predicted_index]) * 100
+        )
 
         predicted_class = class_names[predicted_index]
 
-        # Find disease information if available
-        disease_info = DISEASE_DATA.get(predicted_class)
+        # Find disease information
+        disease_info = DISEASE_DATA.get(
+            predicted_class
+        )
 
         return {
             "message": "Crop disease prediction completed!",
