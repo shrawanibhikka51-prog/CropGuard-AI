@@ -2,7 +2,7 @@
 import { useState, useEffect } from 'react'
 import { jsPDF } from 'jspdf'
 import heroImg from './assets/hero.webp'
-import { supabase } from './supabase'
+import { supabase } from './assets/supabase'
 
 function App() {
   const [selectedImage, setSelectedImage] = useState(null)
@@ -222,6 +222,11 @@ function App() {
       return
     }
 
+    if (!user) {
+      setError('Please login before uploading an image.')
+      return
+    }
+
     setLoading(true)
     setError('')
     setUploadResult(null)
@@ -231,7 +236,7 @@ function App() {
       formData.append('file', selectedFile)
 
       const response = await fetch(
-        '`${import.meta.env.VITE_API_URL}/upload-image`',
+        `${import.meta.env.VITE_API_URL}/upload-image`,
         {
           method: 'POST',
           body: formData
@@ -400,7 +405,7 @@ function App() {
       y += 8
 
       doc.setFontSize(15)
-      doc.setTextColor(22, 101, 52)
+      doc.setTextColor(22, 163, 74)
       doc.text(heading, 20, y)
 
       y += 10
@@ -742,92 +747,48 @@ function App() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
 
-              {/* Total Predictions */}
               <div className="bg-green-50 border border-green-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
-
                 <div className="flex justify-between items-center">
-                  <div className="bg-green-100 p-3 rounded-xl text-2xl">
-                    🔍
-                  </div>
-                  <span className="text-xs text-green-700 font-semibold">
-                    TOTAL
-                  </span>
+                  <div className="bg-green-100 p-3 rounded-xl text-2xl">🔍</div>
+                  <span className="text-xs text-green-700 font-semibold">TOTAL</span>
                 </div>
-
                 <h3 className="text-3xl font-bold text-green-900 mt-5">
                   {totalPredictions}
                 </h3>
-
-                <p className="text-gray-500 mt-1">
-                  Total Predictions
-                </p>
-
+                <p className="text-gray-500 mt-1">Total Predictions</p>
               </div>
 
-              {/* Healthy Predictions */}
               <div className="bg-blue-50 border border-blue-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
-
                 <div className="flex justify-between items-center">
-                  <div className="bg-blue-100 p-3 rounded-xl text-2xl">
-                    🌿
-                  </div>
-                  <span className="text-xs text-blue-700 font-semibold">
-                    HEALTHY
-                  </span>
+                  <div className="bg-blue-100 p-3 rounded-xl text-2xl">🌿</div>
+                  <span className="text-xs text-blue-700 font-semibold">HEALTHY</span>
                 </div>
-
                 <h3 className="text-3xl font-bold text-blue-900 mt-5">
                   {healthyPredictions}
                 </h3>
-
-                <p className="text-gray-500 mt-1">
-                  Healthy Predictions
-                </p>
-
+                <p className="text-gray-500 mt-1">Healthy Predictions</p>
               </div>
 
-              {/* Disease Predictions */}
               <div className="bg-red-50 border border-red-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
-
                 <div className="flex justify-between items-center">
-                  <div className="bg-red-100 p-3 rounded-xl text-2xl">
-                    🦠
-                  </div>
-                  <span className="text-xs text-red-700 font-semibold">
-                    DISEASE
-                  </span>
+                  <div className="bg-red-100 p-3 rounded-xl text-2xl">🦠</div>
+                  <span className="text-xs text-red-700 font-semibold">DISEASE</span>
                 </div>
-
                 <h3 className="text-3xl font-bold text-red-900 mt-5">
                   {diseasePredictions}
                 </h3>
-
-                <p className="text-gray-500 mt-1">
-                  Disease Predictions
-                </p>
-
+                <p className="text-gray-500 mt-1">Disease Predictions</p>
               </div>
 
-              {/* Average Confidence */}
               <div className="bg-purple-50 border border-purple-100 rounded-2xl p-6 shadow-sm hover:shadow-lg transition">
-
                 <div className="flex justify-between items-center">
-                  <div className="bg-purple-100 p-3 rounded-xl text-2xl">
-                    📊
-                  </div>
-                  <span className="text-xs text-purple-700 font-semibold">
-                    AVERAGE
-                  </span>
+                  <div className="bg-purple-100 p-3 rounded-xl text-2xl">📊</div>
+                  <span className="text-xs text-purple-700 font-semibold">AVERAGE</span>
                 </div>
-
                 <h3 className="text-3xl font-bold text-purple-900 mt-5">
                   {averageConfidence}%
                 </h3>
-
-                <p className="text-gray-500 mt-1">
-                  Average Confidence
-                </p>
-
+                <p className="text-gray-500 mt-1">Average Confidence</p>
               </div>
 
             </div>
